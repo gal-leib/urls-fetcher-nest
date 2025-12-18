@@ -16,6 +16,7 @@ Despite having CPU and memory metrics, slow fetches are being observed. The curr
 | | Queue wait time (job queued → processing started) |
 | | Database write latency |
 | | Redis queue latency |
+| | Distributed tracing / correlation IDs |
 
 ## Root Cause Hypotheses for Slow Fetches
 
@@ -27,276 +28,377 @@ Despite having CPU and memory metrics, slow fetches are being observed. The curr
 
 ---
 
+## Recommended Approach: OpenTelemetry
+
+**OpenTelemetry (OTel)** is the industry-standard observability framework and should be the primary instrumentation approach for this service. It provides:
+
+- **Auto-instrumentation** for HTTP, database, and queue operations
+- **Standardized semantic conventions** for metric/span naming
+- **Distributed tracing** with trace/span IDs for correlation
+- **Backend flexibility** - export to Jaeger, Zipkin, Datadog, Grafana Tempo, Prometheus, etc.
+- **Low overhead** - production-ready performance
+
+### Why OpenTelemetry Over Custom Instrumentation
+
+| Aspect | Custom Instrumentation | OpenTelemetry |
+|--------|----------------------|---------------|
+| HTTP timing breakdown | Manual undici diagnostics | Auto via `@opentelemetry/instrumentation-undici` |
+| Database spans | Manual wrapping | Auto via `@opentelemetry/instrumentation-better-sqlite3` |
+| Redis/BullMQ spans | Manual wrapping | Auto via `@opentelemetry/instrumentation-ioredis` |
+| Trace correlation | Build from scratch | Built-in trace context propagation |
+| Metric export | Custom `/metrics` endpoint | Standard OTLP exporters |
+| Maintenance burden | High | Low (community maintained) |
+
+---
+
 ## Implementation Plan
 
-### Phase 1: Granular HTTP Timing Metrics
+### Phase 1: OpenTelemetry SDK Setup
 
-**File**: `src/urls/url-fetcher.service.ts`
+**New files**:
+- `src/telemetry/telemetry.module.ts`
+- `src/telemetry/tracing.ts` (SDK initialization)
 
-**Goal**: Capture detailed timing breakdown for each HTTP request
-
-**Changes**:
-1. Add a `FetchTimingMetrics` interface to capture:
-   ```typescript
-   interface FetchTimingMetrics {
-     dnsLookupMs?: number;      // DNS resolution time
-     tcpConnectMs?: number;     // TCP connection establishment
-     tlsHandshakeMs?: number;   // TLS negotiation (if HTTPS)
-     ttfbMs?: number;           // Time to first byte
-     contentDownloadMs?: number; // Body download time
-     totalMs: number;           // Total request time
-   }
-   ```
-
-2. **Implementation approach**:
-   - Node.js native `fetch` doesn't expose these timings directly
-   - **Option A**: Use `undici` diagnostics channel (Node.js 18+) for timing events
-   - **Option B**: Use custom DNS lookup + socket events via `http`/`https` modules
-   - **Recommended**: Use `undici` since it's Node.js's built-in fetch implementation
-
-3. Update `UrlResult` model to include `timingMetrics` field
-
-4. Store timing breakdown in database for analysis
-
-**Estimated complexity**: Medium
-
----
-
-### Phase 2: Queue Wait Time Tracking
-
-**Files**:
-- `src/urls/urls.service.ts`
-- `src/urls/url-fetch.processor.ts`
-- `src/urls/dto/url-fetch-job-data.dto.ts`
-
-**Goal**: Measure time between job submission and actual processing start
-
-**Changes**:
-1. Add `queuedAt` timestamp to `UrlFetchJobDataDto`:
-   ```typescript
-   class UrlFetchJobDataDto {
-     // existing fields...
-     queuedAt: number; // Unix timestamp when added to queue
-   }
-   ```
-
-2. In `UrlFetchProcessor.process()`, calculate queue wait time:
-   ```typescript
-   const queueWaitMs = Date.now() - job.data.queuedAt;
-   ```
-
-3. Include `queueWaitMs` in result metrics
-
-4. Add logging for queue wait times exceeding threshold (e.g., > 5s)
-
-**Estimated complexity**: Low
-
----
-
-### Phase 3: Database Operation Timing
-
-**File**: `src/urls/job-storage.service.ts`
-
-**Goal**: Track time spent in database operations
-
-**Changes**:
-1. Wrap key operations with timing:
-   - `createJob()` - job creation time
-   - `saveResultAndCheckCompletion()` - result save + atomic counter update
-   - `finalizeJob()` - job finalization time
-
-2. Add a `DatabaseMetrics` helper:
-   ```typescript
-   async trackDbOperation<T>(name: string, operation: () => Promise<T>): Promise<T> {
-     const start = performance.now();
-     try {
-       return await operation();
-     } finally {
-       const durationMs = performance.now() - start;
-       // Log/emit metric
-     }
-   }
-   ```
-
-3. Log warnings for operations exceeding thresholds:
-   - `createJob()` > 100ms
-   - `saveResultAndCheckCompletion()` > 200ms
-   - `finalizeJob()` > 100ms
-
-**Estimated complexity**: Low
-
----
-
-### Phase 4: Structured Logging with Context
-
-**Files**: All service files
-
-**Goal**: Enable correlation and filtering of slow operations
-
-**Changes**:
-1. Add a `LogContext` interface:
-   ```typescript
-   interface LogContext {
-     jobId: string;
-     url?: string;
-     urlIndex?: number;
-     traceId?: string;
-   }
-   ```
-
-2. Implement structured log format:
-   ```json
-   {
-     "timestamp": "2024-01-15T10:30:00.000Z",
-     "level": "warn",
-     "message": "Slow fetch detected",
-     "context": {
-       "jobId": "abc-123",
-       "url": "https://slow-site.com",
-       "durationMs": 15000,
-       "timingBreakdown": {
-         "dnsLookupMs": 2000,
-         "tcpConnectMs": 500,
-         "tlsHandshakeMs": 800,
-         "ttfbMs": 10000,
-         "contentDownloadMs": 1700
-       }
-     }
-   }
-   ```
-
-3. Configure log level threshold for auto-logging slow operations
-
-**Estimated complexity**: Medium
-
----
-
-### Phase 5: Prometheus Metrics Export (Optional)
-
-**New file**: `src/metrics/metrics.module.ts`
-
-**Goal**: Enable time-series analysis and alerting
-
-**Metrics to export**:
-```
-# Histograms
-url_fetch_duration_seconds{status="success|failed"}
-url_fetch_dns_duration_seconds
-url_fetch_ttfb_seconds
-url_fetch_download_seconds
-queue_wait_duration_seconds
-db_operation_duration_seconds{operation="create|save|finalize"}
-
-# Gauges
-queue_depth{status="waiting|active"}
-active_jobs_count
-
-# Counters
-url_fetch_total{status="success|failed"}
-url_fetch_errors_total{error_type="timeout|dns|connection|http"}
+**Dependencies to install**:
+```bash
+npm install @opentelemetry/sdk-node \
+  @opentelemetry/api \
+  @opentelemetry/auto-instrumentations-node \
+  @opentelemetry/exporter-trace-otlp-http \
+  @opentelemetry/exporter-metrics-otlp-http \
+  @opentelemetry/resources \
+  @opentelemetry/semantic-conventions
 ```
 
-**Implementation**:
-1. Install `@willsoto/nestjs-prometheus` or `prom-client`
-2. Create metrics service with histogram/counter definitions
-3. Instrument existing services to record metrics
-4. Add `/metrics` endpoint
-
-**Estimated complexity**: Medium-High
-
----
-
-### Phase 6: Slow Fetch Detection & Alerting
-
-**New file**: `src/urls/slow-fetch.detector.ts`
-
-**Goal**: Proactively identify and log slow fetches with diagnostic info
-
-**Implementation**:
+**Implementation** (`src/telemetry/tracing.ts`):
 ```typescript
-@Injectable()
-export class SlowFetchDetector {
-  private readonly SLOW_THRESHOLD_MS = 5000;
+import { NodeSDK } from '@opentelemetry/sdk-node';
+import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node';
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
+import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-http';
+import { Resource } from '@opentelemetry/resources';
+import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from '@opentelemetry/semantic-conventions';
 
-  analyzeAndLog(url: string, result: UrlResult, timing: FetchTimingMetrics): void {
-    if (timing.totalMs < this.SLOW_THRESHOLD_MS) return;
+const sdk = new NodeSDK({
+  resource: new Resource({
+    [ATTR_SERVICE_NAME]: 'urls-fetcher',
+    [ATTR_SERVICE_VERSION]: '1.0.0',
+  }),
+  traceExporter: new OTLPTraceExporter({
+    url: process.env.OTEL_EXPORTER_OTLP_ENDPOINT || 'http://localhost:4318/v1/traces',
+  }),
+  metricReader: new OTLPMetricExporter({
+    url: process.env.OTEL_EXPORTER_OTLP_ENDPOINT || 'http://localhost:4318/v1/metrics',
+  }),
+  instrumentations: [
+    getNodeAutoInstrumentations({
+      // Enable HTTP client instrumentation (captures fetch/undici)
+      '@opentelemetry/instrumentation-undici': { enabled: true },
+      '@opentelemetry/instrumentation-http': { enabled: true },
+      // Enable Redis instrumentation (for BullMQ)
+      '@opentelemetry/instrumentation-ioredis': { enabled: true },
+      // NestJS framework instrumentation
+      '@opentelemetry/instrumentation-nestjs-core': { enabled: true },
+    }),
+  ],
+});
 
-    const diagnosis = this.diagnose(timing);
-    this.logger.warn({
-      message: 'Slow fetch detected',
-      url,
-      totalMs: timing.totalMs,
-      diagnosis,
-      breakdown: timing,
+export function initTelemetry() {
+  sdk.start();
+  process.on('SIGTERM', () => sdk.shutdown());
+}
+```
+
+**Bootstrap** (`src/main.ts`):
+```typescript
+// Must be first import!
+import { initTelemetry } from './telemetry/tracing';
+initTelemetry();
+
+import { NestFactory } from '@nestjs/core';
+// ... rest of bootstrap
+```
+
+**What this provides automatically**:
+- ✅ HTTP client spans with timing breakdown (DNS, connect, TLS, TTFB)
+- ✅ Redis/BullMQ operation spans
+- ✅ NestJS controller/service spans
+- ✅ Trace context propagation
+- ✅ Error capture and stack traces
+
+**Estimated effort**: 2-3 hours
+
+---
+
+### Phase 2: Custom Spans for Business Logic
+
+**Goal**: Add application-specific spans for queue wait time and job lifecycle
+
+**File**: `src/urls/url-fetch.processor.ts`
+
+```typescript
+import { trace, SpanStatusCode } from '@opentelemetry/api';
+
+const tracer = trace.getTracer('urls-fetcher');
+
+@Processor(QUEUE_NAME)
+export class UrlFetchProcessor {
+  async process(job: Job<UrlFetchJobDataDto>): Promise<void> {
+    const queueWaitMs = Date.now() - job.data.queuedAt;
+
+    return tracer.startActiveSpan('process-url-fetch', async (span) => {
+      span.setAttributes({
+        'job.id': job.data.jobId,
+        'job.url': job.data.url,
+        'job.queue_wait_ms': queueWaitMs,
+      });
+
+      try {
+        const result = await this.urlFetcherService.fetchUrl(job.data.url);
+        span.setAttributes({
+          'fetch.status': result.status,
+          'fetch.http_status': result.httpStatus,
+          'fetch.duration_ms': result.duration,
+        });
+        span.setStatus({ code: SpanStatusCode.OK });
+      } catch (error) {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
+        span.recordException(error);
+        throw error;
+      } finally {
+        span.end();
+      }
     });
-  }
-
-  private diagnose(timing: FetchTimingMetrics): string {
-    if (timing.dnsLookupMs > 2000) return 'DNS_SLOW';
-    if (timing.ttfbMs > 3000) return 'SERVER_SLOW';
-    if (timing.contentDownloadMs > 2000) return 'DOWNLOAD_SLOW';
-    if (timing.tlsHandshakeMs > 1000) return 'TLS_SLOW';
-    return 'UNKNOWN';
   }
 }
 ```
 
-**Estimated complexity**: Low
-
----
-
-## Recommended Implementation Order
-
-| Priority | Phase | Impact | Effort |
-|----------|-------|--------|--------|
-| **1** | Phase 2: Queue Wait Time | High | Low |
-| **2** | Phase 3: DB Operation Timing | High | Low |
-| **3** | Phase 1: HTTP Timing Metrics | Very High | Medium |
-| **4** | Phase 6: Slow Fetch Detection | High | Low |
-| **5** | Phase 4: Structured Logging | Medium | Medium |
-| **6** | Phase 5: Prometheus Metrics | Medium | Medium-High |
-
----
-
-## Quick Wins (Can Implement First)
-
-### 1. Queue Wait Time (30 min)
-- Add timestamp to job data when queuing
-- Log queue wait in processor
-- Immediate visibility into queue delays
-
-### 2. DB Operation Timing (30 min)
-- Wrap operations with `performance.now()`
-- Log slow operations
-- Identify SQLite bottlenecks
-
-### 3. Slow Fetch Threshold Logging (15 min)
-- Add conditional logging for fetches > 5s
-- Include URL and duration
-- Quick visibility without schema changes
-
----
-
-## Data Model Changes
-
-### Option A: Extend `url_results` Table (Recommended for Phase 1)
-```sql
-ALTER TABLE url_results ADD COLUMN timing_metrics TEXT; -- JSON blob
+**File**: `src/urls/urls.service.ts` - Add `queuedAt` timestamp:
+```typescript
+await this.urlQueue.add('fetch-url', {
+  jobId,
+  url,
+  urlIndex: index,
+  totalUrls: urls.length,
+  queuedAt: Date.now(),  // Add this
+});
 ```
 
-### Option B: Separate Metrics Table (For Phase 5)
-```sql
-CREATE TABLE fetch_metrics (
-  id INTEGER PRIMARY KEY,
-  result_id INTEGER REFERENCES url_results(id),
-  dns_lookup_ms INTEGER,
-  tcp_connect_ms INTEGER,
-  tls_handshake_ms INTEGER,
-  ttfb_ms INTEGER,
-  content_download_ms INTEGER,
-  queue_wait_ms INTEGER,
-  db_write_ms INTEGER
-);
+**Estimated effort**: 1-2 hours
+
+---
+
+### Phase 3: Custom Metrics for Business KPIs
+
+**Goal**: Export application-specific metrics via OTel Metrics API
+
+**File**: `src/telemetry/metrics.service.ts`
+
+```typescript
+import { Injectable } from '@nestjs/common';
+import { metrics, ValueType } from '@opentelemetry/api';
+
+@Injectable()
+export class MetricsService {
+  private meter = metrics.getMeter('urls-fetcher');
+
+  // Histograms for latency distribution
+  public fetchDuration = this.meter.createHistogram('url_fetch_duration', {
+    description: 'URL fetch duration in milliseconds',
+    unit: 'ms',
+    valueType: ValueType.DOUBLE,
+  });
+
+  public queueWaitDuration = this.meter.createHistogram('queue_wait_duration', {
+    description: 'Time spent waiting in queue',
+    unit: 'ms',
+    valueType: ValueType.DOUBLE,
+  });
+
+  public dbOperationDuration = this.meter.createHistogram('db_operation_duration', {
+    description: 'Database operation duration',
+    unit: 'ms',
+    valueType: ValueType.DOUBLE,
+  });
+
+  // Counters
+  public fetchTotal = this.meter.createCounter('url_fetch_total', {
+    description: 'Total URL fetches',
+  });
+
+  public fetchErrors = this.meter.createCounter('url_fetch_errors', {
+    description: 'URL fetch errors by type',
+  });
+}
+```
+
+**Usage in services**:
+```typescript
+// In UrlFetchProcessor
+this.metricsService.queueWaitDuration.record(queueWaitMs, {
+  'job.id': jobId,
+});
+
+this.metricsService.fetchDuration.record(result.duration, {
+  'status': result.status,
+  'http_status': String(result.httpStatus),
+});
+
+// In JobStorageService
+const start = performance.now();
+await this.db.insert(...);
+this.metricsService.dbOperationDuration.record(performance.now() - start, {
+  'operation': 'save_result',
+});
+```
+
+**Estimated effort**: 2 hours
+
+---
+
+### Phase 4: Observability Backend Setup
+
+**Option A: Local Development (Docker Compose)**
+
+```yaml
+# docker-compose.observability.yml
+services:
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    ports:
+      - "16686:16686"  # UI
+      - "4318:4318"    # OTLP HTTP
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+```
+
+**Option B: Cloud/Production**
+- **Grafana Cloud**: Free tier available, supports OTLP
+- **Datadog**: OTel collector integration
+- **AWS X-Ray**: Via OTel collector
+- **Honeycomb**: Native OTLP support
+
+**Estimated effort**: 1-2 hours
+
+---
+
+### Phase 5: Slow Fetch Alerting
+
+**Goal**: Create alerts based on OTel metrics
+
+**Grafana Alert Example**:
+```yaml
+# Alert when P95 fetch duration > 10s
+- alert: SlowFetchP95
+  expr: histogram_quantile(0.95, rate(url_fetch_duration_bucket[5m])) > 10000
+  for: 5m
+  labels:
+    severity: warning
+  annotations:
+    summary: "High P95 fetch latency detected"
+```
+
+**Jaeger Trace Analysis**:
+- Filter traces by `duration > 5s`
+- Group by `http.url` to find slow domains
+- Analyze span breakdown (DNS, connect, TTFB)
+
+---
+
+## Environment Configuration
+
+```bash
+# .env additions
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+OTEL_SERVICE_NAME=urls-fetcher
+OTEL_LOG_LEVEL=info
+
+# Optional: sampling for high-volume production
+OTEL_TRACES_SAMPLER=parentbased_traceidratio
+OTEL_TRACES_SAMPLER_ARG=0.1  # 10% sampling
+```
+
+---
+
+## What You'll See in Traces
+
+After implementation, each URL fetch will produce a trace like:
+
+```
+Trace: urls-fetcher
+├── POST /urls (NestJS controller) [2ms]
+│   └── UrlsService.submitFetchJob [1ms]
+│       └── JobStorageService.createJob [5ms]
+│           └── SQLite INSERT [3ms]
+│
+└── process-url-fetch (BullMQ worker) [1,250ms]
+    ├── queue_wait_ms: 150ms (attribute)
+    ├── fetch GET https://example.com [1,100ms]
+    │   ├── dns.lookup [50ms]
+    │   ├── tcp.connect [30ms]
+    │   ├── tls.handshake [80ms]
+    │   ├── http.request [800ms]  ← TTFB
+    │   └── http.response [140ms] ← Download
+    └── JobStorageService.saveResult [45ms]
+        └── SQLite INSERT [40ms]
+```
+
+---
+
+## Implementation Order
+
+| Priority | Phase | What It Provides | Effort |
+|----------|-------|------------------|--------|
+| **1** | Phase 1: OTel SDK Setup | Auto HTTP/Redis/NestJS instrumentation | 2-3h |
+| **2** | Phase 2: Custom Spans | Queue wait time, job context | 1-2h |
+| **3** | Phase 4: Backend Setup | Visualization in Jaeger/Grafana | 1-2h |
+| **4** | Phase 3: Custom Metrics | Business KPIs, histograms | 2h |
+| **5** | Phase 5: Alerting | Proactive slow fetch detection | 1h |
+
+**Total estimated effort**: 7-10 hours
+
+---
+
+## Quick Win: Queue Wait Time (No OTel)
+
+If you want immediate visibility before full OTel setup:
+
+**File**: `src/urls/dto/url-fetch-job-data.dto.ts`
+```typescript
+export class UrlFetchJobDataDto {
+  // ... existing fields
+  queuedAt: number;
+}
+```
+
+**File**: `src/urls/urls.service.ts`
+```typescript
+await this.urlQueue.add('fetch-url', {
+  ...jobData,
+  queuedAt: Date.now(),
+});
+```
+
+**File**: `src/urls/url-fetch.processor.ts`
+```typescript
+const queueWaitMs = Date.now() - job.data.queuedAt;
+if (queueWaitMs > 5000) {
+  this.logger.warn(`High queue wait time: ${queueWaitMs}ms for job ${job.data.jobId}`);
+}
 ```
 
 ---
@@ -305,11 +407,11 @@ CREATE TABLE fetch_metrics (
 
 After implementation, we should be able to answer:
 
-1. **Where is time being spent?** - Detailed breakdown per request
-2. **Is the queue backing up?** - Queue wait time metrics
-3. **Is the database a bottleneck?** - DB operation timing
-4. **Which URLs are slow?** - Per-URL timing with diagnosis
-5. **What type of slowness?** - DNS/TTFB/Download categorization
+1. **Where is time being spent?** → Trace span breakdown (DNS/TCP/TLS/TTFB/download)
+2. **Is the queue backing up?** → `queue_wait_duration` histogram
+3. **Is the database a bottleneck?** → SQLite spans in traces
+4. **Which URLs are slow?** → Filter traces by duration, group by URL
+5. **What type of slowness?** → Span attributes show DNS vs server vs download
 
 ---
 
@@ -317,16 +419,33 @@ After implementation, we should be able to answer:
 
 | Risk | Mitigation |
 |------|------------|
-| Increased logging volume | Use sampling for detailed timing (e.g., 10% of requests) |
-| Storage overhead for metrics | Use JSON blob with TTL cleanup policy |
-| Performance impact of timing | Use `performance.now()` (sub-microsecond overhead) |
-| Undici diagnostics complexity | Start with simple timing, add granular later |
+| OTel SDK overhead | Negligible (<1% CPU), well-benchmarked in production |
+| High trace volume | Use sampling (10% in production) |
+| Backend costs | Start with free Jaeger/Grafana; sample aggressively |
+| Learning curve | OTel has excellent docs and NestJS examples |
+
+---
+
+## Alternative: Hybrid Approach
+
+If OTel feels like too much initially, you can:
+
+1. **Start with Quick Win** (queue wait logging) - 30 minutes
+2. **Add custom timing logs** (structured JSON) - 1-2 hours
+3. **Migrate to OTel later** when you need trace correlation
+
+However, **OTel is recommended** because:
+- The auto-instrumentation provides more value with less code
+- You avoid building/maintaining custom instrumentation
+- It's the industry standard your team likely already knows
 
 ---
 
 ## Next Steps
 
-1. Review and approve this plan
-2. Start with Quick Wins for immediate visibility
-3. Implement Phase 1 (HTTP timing) with undici diagnostics
-4. Iterate based on findings from initial instrumentation
+1. ✅ Review and approve this plan
+2. Install OTel dependencies
+3. Create `src/telemetry/tracing.ts` with SDK setup
+4. Run with Jaeger locally to verify traces
+5. Add custom spans for queue wait time
+6. Iterate based on trace analysis findings
