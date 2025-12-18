@@ -1,0 +1,1 @@
+CREATE INDEX `idx_url_results_job_id` ON `url_results` (`job_id`);

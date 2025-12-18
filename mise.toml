@@ -1,0 +1,3 @@
+[tools]
+node = "25"
+"npm:@nestjs/cli" = "latest"

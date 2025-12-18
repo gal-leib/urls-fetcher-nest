@@ -1,0 +1,56 @@
+# Dependencies
+node_modules
+
+# Build output
+dist
+
+# Git
+.git
+.gitignore
+
+# IDE
+.idea
+.vscode
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test files
+coverage
+*.spec.ts
+test
+
+# Documentation
+*.md
+!README.md
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Development files
+.nvmrc
+.editorconfig
+.prettierrc
+.eslintrc*
+eslint.config.mjs
+jest*.json
+
+# Docker files (no need to copy into image)
+Dockerfile*
+docker-compose*.yml
+.dockerignore
+
+# Data directory (SQLite files)
+data
+
+# Scripts
+scripts
+
+# Claude/AI config
+.claude
+CLAUDE.md

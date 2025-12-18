@@ -1,0 +1,41 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1765962491717,
+      "tag": "0000_tearful_miss_america",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1765962636952,
+      "tag": "0001_strong_wolfsbane",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1765999873094,
+      "tag": "0002_jazzy_bloodstorm",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1766010311708,
+      "tag": "0003_jazzy_mercury",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1766012177671,
+      "tag": "0004_moaning_magma",
+      "breakpoints": true
+    }
+  ]
+}

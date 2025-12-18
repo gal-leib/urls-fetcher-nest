@@ -1,0 +1,1 @@
+ALTER TABLE `fetch_jobs` ADD `processed_count` integer DEFAULT 0 NOT NULL;
