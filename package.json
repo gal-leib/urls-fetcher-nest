@@ -35,7 +35,7 @@
     "@nestjs/common": "^11.0.1",
     "@nestjs/config": "^4.0.2",
     "@nestjs/core": "^11.0.1",
-    "@nestjs/platform-express": "^11.0.1",
+    "@nestjs/platform-express": "^11.1.15",
     "@nestjs/terminus": "^11.0.0",
     "async-retry": "^1.3.3",
     "bullmq": "^5.66.1",
